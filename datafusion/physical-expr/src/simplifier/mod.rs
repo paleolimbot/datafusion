@@ -56,7 +56,7 @@ impl<'a> PhysicalExprSimplifier<'a> {
                 let rewritten = not::simplify_not_expr(node, schema)?
                     .transform_data(|node| unwrap_cast_in_comparison(node, schema))?
                     .transform_data(|node| {
-                        const_evaluator::simplify_const_expr_immediate(node, batch)
+                        const_evaluator::simplify_const_expr_immediate(node, batch, schema)
                     })?;
 
                 #[cfg(debug_assertions)]
@@ -85,7 +85,8 @@ mod tests {
     use crate::expressions::{
         BinaryExpr, CastExpr, Literal, NotExpr, TryCastExpr, col, in_list, lit,
     };
-    use arrow::datatypes::{DataType, Field};
+    use arrow::array::BinaryArray;
+    use arrow::datatypes::{DataType, Field, FieldRef};
     use datafusion_common::ScalarValue;
     use datafusion_common::config::ConfigOptions;
     use datafusion_expr::{
@@ -93,6 +94,7 @@ mod tests {
     };
     use datafusion_expr_common::columnar_value::ColumnarValue;
     use datafusion_functions::regex::regexp_like;
+    use std::fmt;
 
     fn test_schema() -> Schema {
         Schema::new(vec![
@@ -486,6 +488,136 @@ mod tests {
         let result = simplifier.simplify(expr).unwrap();
         let literal = as_literal(&result);
         assert_eq!(literal.value(), &ScalarValue::Int32(Some(3)));
+    }
+
+    #[test]
+    fn test_constant_cast_preserves_field_metadata() -> Result<()> {
+        let schema = Schema::empty();
+        let simplifier = PhysicalExprSimplifier::new(&schema);
+        let metadata = [(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string(),
+        )];
+        let target = Arc::new(
+            Field::new("geometry", DataType::Binary, true).with_metadata(metadata),
+        );
+
+        for value in [Some(vec![1, 2, 3]), None] {
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new_with_target_field(
+                lit(ScalarValue::Binary(value.clone())),
+                Arc::clone(&target),
+                None,
+            ));
+            let expected = expr.return_field(&schema)?;
+            let simplified = simplifier.simplify(Arc::clone(&expr))?;
+            assert_eq!(as_literal(&simplified).value(), &ScalarValue::Binary(value));
+            assert_eq!(
+                simplified.return_field(&schema)?.metadata(),
+                expected.metadata()
+            );
+
+            #[expect(deprecated, reason = "exercise the public constant evaluator")]
+            let legacy = const_evaluator::simplify_const_expr(expr)?.data;
+            assert_eq!(
+                legacy.return_field(&schema)?.metadata(),
+                expected.metadata()
+            );
+        }
+
+        Ok(())
+    }
+
+    #[derive(Debug, Eq)]
+    struct ArrayResultExpr {
+        child: Arc<dyn PhysicalExpr>,
+    }
+
+    impl PartialEq for ArrayResultExpr {
+        fn eq(&self, other: &Self) -> bool {
+            self.child.eq(&other.child)
+        }
+    }
+
+    impl std::hash::Hash for ArrayResultExpr {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.child.hash(state);
+        }
+    }
+
+    impl fmt::Display for ArrayResultExpr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "array_result({})", self.child)
+        }
+    }
+
+    impl PhysicalExpr for ArrayResultExpr {
+        fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(self, f)
+        }
+
+        fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+            Ok(DataType::Binary)
+        }
+
+        fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {
+            Ok(Arc::new(
+                Field::new("geometry", DataType::Binary, true).with_metadata([(
+                    "ARROW:extension:name".to_string(),
+                    "geoarrow.wkb".to_string(),
+                )]),
+            ))
+        }
+
+        fn evaluate(
+            &self,
+            _batch: &arrow::record_batch::RecordBatch,
+        ) -> Result<ColumnarValue> {
+            Ok(ColumnarValue::Array(Arc::new(BinaryArray::from(vec![
+                Some(&b"wkb"[..]),
+            ]))))
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![&self.child]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(Self {
+                child: Arc::clone(&children[0]),
+            }))
+        }
+    }
+
+    #[test]
+    fn test_constant_array_result_preserves_field_metadata() -> Result<()> {
+        let schema = Schema::empty();
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(ArrayResultExpr { child: lit(1i32) });
+        let expected = expr.return_field(&schema)?;
+        let simplified =
+            PhysicalExprSimplifier::new(&schema).simplify(Arc::clone(&expr))?;
+        assert_eq!(
+            as_literal(&simplified).value(),
+            &ScalarValue::Binary(Some(b"wkb".to_vec()))
+        );
+        assert_eq!(
+            simplified.return_field(&schema)?.metadata(),
+            expected.metadata()
+        );
+
+        #[expect(deprecated, reason = "exercise the public constant evaluator")]
+        let legacy = const_evaluator::simplify_const_expr(expr)?.data;
+        assert_eq!(
+            legacy.return_field(&schema)?.metadata(),
+            expected.metadata()
+        );
+        Ok(())
     }
 
     #[test]

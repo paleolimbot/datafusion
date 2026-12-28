@@ -16,7 +16,7 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::Operator;
 
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, CaseExpr, Column, IsNullExpr, Literal,
+    BinaryExpr, CaseExpr, CastExpr, Column, IsNullExpr, Literal,
 };
 
 fn catalog_sales_schema() -> Schema {
@@ -263,6 +263,29 @@ fn bench_simplify(
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
+    let empty_schema = Schema::empty();
+    let plain_constant: Arc<dyn PhysicalExpr> =
+        Arc::new(BinaryExpr::new(lit_i32(1), Operator::Plus, lit_i32(2)));
+    bench_simplify(c, "constant/plain", &empty_schema, &plain_constant);
+
+    let target = Arc::new(
+        Field::new("geometry", DataType::Binary, true).with_metadata([(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string(),
+        )]),
+    );
+    let extension_constant: Arc<dyn PhysicalExpr> =
+        Arc::new(CastExpr::new_with_target_field(
+            Arc::new(Literal::new(ScalarValue::Binary(Some(vec![1, 2, 3])))),
+            target,
+            None,
+        ));
+    bench_simplify(c, "constant/extension", &empty_schema, &extension_constant);
+
+    let column_schema = Schema::new(vec![Field::new("c", DataType::Int32, false)]);
+    let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("c", 0));
+    bench_simplify(c, "unchanged/column", &column_schema, &column);
+
     let cs_schema = catalog_sales_schema();
     let ws_schema = web_sales_schema();
 

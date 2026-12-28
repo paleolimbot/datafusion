@@ -9,6 +9,7 @@ use std::sync::Arc;
 use arrow::array::new_null_array;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err};
 use datafusion_expr::{Operator, simplify::REGEX_PLANNING_SIZE_LIMIT_BYTES};
@@ -47,12 +48,12 @@ pub fn simplify_const_expr(
     // Evaluate the expression
     match expr.evaluate(batch) {
         Ok(ColumnarValue::Scalar(scalar)) => {
-            Ok(Transformed::yes(Arc::new(Literal::new(scalar))))
+            folded_literal(&expr, scalar, batch.schema_ref())
         }
         Ok(ColumnarValue::Array(arr)) if arr.len() == 1 => {
             // Some operations return an array even for scalar inputs
             let scalar = ScalarValue::try_from_array(&arr, 0)?;
-            Ok(Transformed::yes(Arc::new(Literal::new(scalar))))
+            folded_literal(&expr, scalar, batch.schema_ref())
         }
         Ok(_) => {
             // Unexpected result - keep original expression
@@ -80,6 +81,7 @@ pub fn simplify_const_expr(
 pub(crate) fn simplify_const_expr_immediate(
     expr: Arc<dyn PhysicalExpr>,
     batch: &RecordBatch,
+    schema: &Schema,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     // Already a literal - nothing to do
     if expr.is::<Literal>() {
@@ -120,13 +122,11 @@ pub(crate) fn simplify_const_expr_immediate(
 
     // Evaluate the expression
     match expr.evaluate(batch) {
-        Ok(ColumnarValue::Scalar(scalar)) => {
-            Ok(Transformed::yes(Arc::new(Literal::new(scalar))))
-        }
+        Ok(ColumnarValue::Scalar(scalar)) => folded_literal(&expr, scalar, schema),
         Ok(ColumnarValue::Array(arr)) if arr.len() == 1 => {
             // Some operations return an array even for scalar inputs
             let scalar = ScalarValue::try_from_array(&arr, 0)?;
-            Ok(Transformed::yes(Arc::new(Literal::new(scalar))))
+            folded_literal(&expr, scalar, schema)
         }
         Ok(_) => {
             // Unexpected result - keep original expression
@@ -139,6 +139,19 @@ pub(crate) fn simplify_const_expr_immediate(
             Ok(Transformed::no(expr))
         }
     }
+}
+
+fn folded_literal(
+    expr: &Arc<dyn PhysicalExpr>,
+    scalar: ScalarValue,
+    schema: &Schema,
+) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+    let field = expr.return_field(schema)?;
+    let metadata =
+        (!field.metadata().is_empty()).then(|| FieldMetadata::from(field.metadata()));
+    Ok(Transformed::yes(Arc::new(Literal::new_with_metadata(
+        scalar, metadata,
+    ))))
 }
 
 /// Create a 1-row dummy RecordBatch for evaluating constant expressions.
